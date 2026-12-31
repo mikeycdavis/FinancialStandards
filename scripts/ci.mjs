@@ -34,7 +34,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -65,24 +65,36 @@ export const STAGES = [
 ];
 
 /**
- * Split a stage command into argv.
+ * Resolve a stage command to an executable and its arguments.
  *
  * Deliberately not a shell invocation. Running these through a shell would make the pipeline's
  * behaviour depend on which shell the container happens to have, and would make a stage command a
  * place where quoting bugs turn into arbitrary execution. The commands are known, fixed, and
  * space-separated; anything more elaborate belongs in the script the stage calls.
+ *
+ * On Windows, Node 20.12+ refuses to spawn a .cmd file without a shell (EINVAL), so npm is started
+ * as `node <npm-cli.js>`, found beside the running node. If it is not there the stage fails with
+ * that reason; it never falls back to a shell.
  */
-function argv(command) {
+export function commandFor(command, { platform = process.platform, execPath = process.execPath, exists = existsSync } = {}) {
   const parts = command.split(" ");
-  const exe = parts[0] === "npm" && process.platform === "win32" ? "npm.cmd" : parts[0];
-  return [exe, parts.slice(1)];
+  if (parts[0] !== "npm") return { exe: parts[0], args: parts.slice(1) };
+  if (platform !== "win32") return { exe: "npm", args: parts.slice(1) };
+  const cli = path.join(path.dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (!exists(cli)) throw new Error(`npm-cli.js not found beside node at ${cli}`);
+  return { exe: execPath, args: [cli, ...parts.slice(1)] };
 }
 
 function runStage(stage, { verbose }) {
-  const [exe, args] = argv(stage.command);
   if (verbose) console.log(`\n$ ${stage.command}`);
   const startedAt = Date.now();
-  const result = spawnSync(exe, args, { cwd: ROOT, stdio: "inherit", shell: false });
+  let result;
+  try {
+    const { exe, args } = commandFor(stage.command);
+    result = spawnSync(exe, args, { cwd: ROOT, stdio: "inherit", shell: false });
+  } catch (error) {
+    result = { error };
+  }
   const durationMs = Date.now() - startedAt;
 
   // spawnSync reports a failure to start in `error`, and a signal death in `signal`. Neither is a
